@@ -23,13 +23,15 @@ import testchipip.soc.{SubsystemInjector, SubsystemInjectorKey}
   * @param homeSets sets of the home cache: capacity = ways * sets * 64 B (default 16 KiB)
   * @param ctrlAddress base of the home's 4 KiB control block (flush registers), on the CBUS.
   *                    Default: right after the main L2's control block at 0x2010000
+  * @param tapAddress  base of the tap's 4 KiB counter block, on the CBUS. Default: right after ours
   */
 case class CXLMemParams(
   base: BigInt = BigInt("100000000", 16),
   size: BigInt = 64 << 10,
   homeWays: Int = 4,
   homeSets: Int = 64,
-  ctrlAddress: BigInt = 0x2011000)
+  ctrlAddress: BigInt = 0x2011000,
+  tapAddress: BigInt = 0x2012000)
 
 /** None = no CXL window. WithCXLMem sets it. */
 case object CXLMemKey extends Field[Option[CXLMemParams]](None)
@@ -40,7 +42,7 @@ case object CXLMemKey extends Field[Option[CXLMemParams]](None)
 
 /** Everything for the CXL window, in its own clock domain (clocked by the SBUS, see the injector).
   *
-  *   SBUS -> cache (the home) -> cork -> fragmenter -> ram (stand-in for the CXL device)
+  *   SBUS -> cache (the home) -> cork -> tap -> bridge ==CXL-lite==> device model
   *
   * Unlike the main L2 (WithInclusiveCache) there is no skipMMIO filter and no extra buffers:
   * the crossbar routes by address and the window is cacheable (ARWXC), so the dcache's MMIO
@@ -64,21 +66,25 @@ class CXLMem(params: CXLMemParams, blockBytes: Int, beatBytes: Int, ctrlBeatByte
       beatBytes = ctrlBeatBytes,   // width of the bus the registers hang off (the CBUS)
       bankedControl = false))))
 
-  // The "device"
-  val ram = LazyModule(new TLRAM(
-    address = AddressSet(params.base, params.size - 1),
-    beatBytes = beatBytes))
+  // TileLink -> CXL-lite, with the device model behind it (replaces the TLRAM + fragmenter)
+  val bridge = LazyModule(new CXLBridge(AddressSet(params.base, params.size - 1), blockBytes, beatBytes))
 
   // Ends the coherence protocol: Acquire -> Get, ReleaseData -> PutFull (and the answers back)
   val cork = LazyModule(new TLCacheCork)
 
-  ram.node := TLFragmenter(beatBytes, blockBytes) := cork.node := cache.node
+  // Watches what goes to the "device": whole 64 B Get / PutFull, like CXL.mem MemRd / MemWr
+  val tap = LazyModule(new CXLTap(params.tapAddress, ctrlBeatBytes))
+
+  bridge.node := tap.node := cork.node := cache.node
 
   // The entry point the SBUS connects to: now the cache
   val node = cache.node
 
   // The entry point for the control registers (flush etc.); the injector connects the CBUS here
   val ctrlNode = cache.ctrls.head.ctrlnode
+
+  // The entry point for the tap's counters, also connected to the CBUS by the injector
+  val tapNode = tap.ctrlNode
 
   override lazy val desiredName = "CXLMem"
 }
@@ -100,6 +106,8 @@ case object CXLMemInjector extends SubsystemInjector((_p, subsystem) => {
     // Control registers on the CBUS, like the main L2's. Registers take single beats only, so a
     // fragmenter splits any bursts. No clock crossing (the main L2 does the same, NoCrossing).
     cbus.coupleTo("cxl_mem_ctrl") { cxl.ctrlNode := TLFragmenter(cbus.beatBytes, cbus.blockBytes) := _ }
+    // Same for the tap's counters
+    cbus.coupleTo("cxl_tap_ctrl") { cxl.tapNode := TLFragmenter(cbus.beatBytes, cbus.blockBytes) := _ }
   }
 })
 
