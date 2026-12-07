@@ -1,36 +1,14 @@
 package chipyard.example.cxl
 
 import chisel3._
-import chisel3.util._
 
 import org.chipsalliance.cde.config.{Config, Parameters}
 import org.chipsalliance.diplomacy.lazymodule._
-import freechips.rocketchip.diplomacy.{AddressSet, IdRange, TransferSizes}
+import freechips.rocketchip.diplomacy.{AddressSet, TransferSizes}
 import freechips.rocketchip.subsystem.BaseSubsystemConfig
 import freechips.rocketchip.tilelink._
 import freechips.rocketchip.unittest._
 import chipyard.example.cxl.home._
-
-/** Gives write-backs (Release) their own IDs. A home may use one ID for an Acquire and a Release at the
-  * same time. That is legal, but TLBroadcast can turn both into requests with the same ID.
-  */
-class ReleaseIds(implicit p: Parameters) extends LazyModule {
-  def offset(ids: Int) = 1 << log2Ceil(ids) // one extra ID bit, set for a Release
-  val node = TLAdapterNode(clientFn = { cp =>
-    require (cp.clients.size == 1)
-    cp.v1copy(clients = cp.clients.map(c => c.v1copy(sourceId = IdRange(0, 2 * offset(cp.endSourceId)))))
-  })
-
-  lazy val module = new Impl
-  class Impl extends LazyModuleImp(this) {
-    (node.in zip node.out).foreach { case ((in, edgeIn), (out, _)) =>
-      out <> in
-      val isRelease = in.c.bits.opcode === TLMessages.Release || in.c.bits.opcode === TLMessages.ReleaseData
-      out.c.bits.source := in.c.bits.source | Mux(isRelease, offset(edgeIn.client.endSourceId).U, 0.U)
-      in.d.bits.source  := out.d.bits.source // narrower: drops the extra bit again
-    }
-  }
-}
 
 /** Two homes share one memory. No cores and no CXL: TLBroadcast plays the shared device, because
   * it already asks one home to give a line back (a probe) when the other home wants it.
@@ -58,11 +36,8 @@ class CXLHomePair(txns: Int, withL1: Boolean)(implicit p: Parameters) extends La
   val ram       = LazyModule(new TLRAM(window, beatBytes = beatBytes))
   val watch     = TLIdentityNode() // no hardware: lets this module see the wires, to count probes
 
-  // TLBroadcast passes on the RAM's "answers take at least 1 cycle", but acknowledges a Release in
-  // the same cycle. Promise 0 cycles instead, or the protocol checkers complain.
-  val noMinLatency = TLAdapterNode(managerFn = _.v1copy(minLatency = 0))
-
-  ram.node := TLFragmenter(beatBytes, blockBytes) := noMinLatency := broadcast.node := watch := xbar.node
+  // TLNoMinLatency and TLReleaseIds: TLBroadcast quirks, see CXLSharedMem.scala
+  ram.node := TLFragmenter(beatBytes, blockBytes) := TLNoMinLatency() := broadcast.node := watch := xbar.node
 
   val fuzzers = Seq.tabulate(2) { i =>
     val home = LazyModule(new InclusiveCache(
@@ -82,8 +57,7 @@ class CXLHomePair(txns: Int, withL1: Boolean)(implicit p: Parameters) extends La
       supportsArithmetic = m.supportsArithmetic.intersect(word),
       supportsLogical    = m.supportsLogical.intersect(word))))
 
-    val releaseIds = LazyModule(new ReleaseIds)
-    xbar.node := releaseIds.node := TLDelayer(0.1) := home.node
+    xbar.node := TLReleaseIds() := TLDelayer(0.1) := home.node
     if (withL1) {
       val l1 = LazyModule(new InclusiveCache(
         CacheParameters(level = 1, ways = 2, sets = 2, blockBytes, beatBytes, hintsSkipProbe = false),
@@ -98,7 +72,6 @@ class CXLHomePair(txns: Int, withL1: Boolean)(implicit p: Parameters) extends La
   lazy val module = new Impl
   class Impl extends LazyModuleImp(this) with UnitTestModule {
     io.finished := fuzzers.map(_.module.io.finished).reduce(_ && _)
-    (noMinLatency.out zip noMinLatency.in).foreach { case ((out, _), (in, _)) => out <> in }
 
     // So that a pass also shows that lines really moved between the homes
     val (wires, _) = watch.in.head

@@ -37,6 +37,7 @@ class DigitalTop(implicit p: Parameters) extends ChipyardSystem
   with constellation.soc.CanHaveGlobalNoC // Support instantiating a global NoC interconnect
   with rerocc.CanHaveReRoCCTiles // Support tiles that instantiate rerocc-attached accelerators
   with testchipip.ctc.CanHavePeripheryCTC // Support optional CTC link
+  with chipyard.example.cxl.CanHaveCXLMem // Enables the optional CXL memory window (CXL tutorial)
 {
   override lazy val module = new DigitalTopModule(this)
 }
